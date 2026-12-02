@@ -33,6 +33,7 @@ Supports two AI backends: **Claude** (Anthropic API) and **llava:7b** (Ollama, f
 - **Grafana dashboard** — pre-built JSON ready to import
 - **Timelapse** — saves a frame every 30 seconds and compiles to a downloadable MP4 on demand
 - **Social-ready timelapse** — pick an aspect ratio (9:16 Reels/Stories, 4:5 IG feed, 1:1, or native) for the compiled timelapse, with a blurred-fill / letterbox / crop mode and an optional burn-in caption (print time, filament, date). The live view and AI detection always use the full frame. All in the ⚙ settings panel
+- **Network printers (Snapmaker U1 / Klipper)** — add a Moonraker printer by IP and it appears as its own tab in the same dashboard, with its built-in camera as the live view and AI feed, plus temps, layers, slicer ETA, filament sensors, pause/resume/cooldown/e-stop and alerts. See [Network printers](#network-printers-snapmaker-u1--klipper)
 - **Multi-camera support** — auto-detects cameras, opens Preview snapshots so you can visually identify which index maps to your printer
 
 ---
@@ -120,6 +121,8 @@ There are two layers:
 | `GCODE_VOLUME_ROOT` | `/Volumes` | Where removable media mounts; volumes appearing here are indexed. Blank = off |
 | `GCODE_WATCH_PATHS` | — | Extra folders of `.gcode` to index, comma-separated |
 | `GCODE_INDEX_DIR` | `gcode_index` | Where per-file indexes are cached |
+| `PRINTER_NAME` | `Ender 3` | Name of the USB printer (its dashboard tab, alert prefix) |
+| `MOONRAKER_PRINTERS` | — | Network printers to monitor alongside it, `Name=host` comma-separated, e.g. `Snapmaker U1=10.0.0.164` |
 
 ---
 
@@ -228,6 +231,52 @@ No firmware changes, and nothing is ever sent to the printer beyond the read-onl
 - The alert is a notification only. It does not resume the print or touch the
   heaters, which stay at temperature — so a long unattended runout still ends in
   a cold-weld seam or an oozing nozzle. Act on the alert.
+
+---
+
+## Network printers (Snapmaker U1 / Klipper)
+
+Printers running Klipper with Moonraker — the Snapmaker U1 out of the box —
+are monitored over Wi-Fi, side by side with the USB printer, in one dashboard:
+
+```env
+MOONRAKER_PRINTERS=Snapmaker U1=10.0.0.164
+```
+
+Restart, and a printer switcher appears in the dashboard header (its own row on
+a phone). Each tab is a fully separate monitor — its own AI session, alerts,
+auto-start, timelapse, print history, maintenance hours and ⚙ settings (kept in
+`printers/<id>/`). The USB printer keeps the files it always used.
+
+**What comes over the network.** Klipper already knows what the serial
+controller has to infer, so nothing needs indexing or polling budgets:
+temperatures of the tool head that is printing, the job name, layer `n/N`,
+progress, a slicer-based ETA (from the file's metadata, rescaled to how the
+print is actually tracking), Z, lifetime print hours, and the runout sensor of
+the active tool head. Pause / Resume / Cooldown / E-Stop and the auto-pause on a
+confirmed failure all work; Cooldown turns off every tool head and the bed.
+
+**The built-in camera.** On stock U1 firmware the camera isn't a stream: it
+writes a still to Moonraker's `camera` folder about every 1.5 s, but only for a
+short while after it's woken. The monitor wakes it (the `camera.start_monitor`
+call on Moonraker's websocket) while you're watching the tab or a print is
+running, and lets it sleep otherwise. Expect ~1 fps in the live view — plenty
+for AI analysis and timelapses. A page opened cold takes a few seconds to show
+the first frame.
+
+**Pauses.** A pause the monitor didn't send is reported as the printer waiting
+on you (filament change, the U1's own detection, or a pause from its screen). If
+the active tool head's runout sensor reads empty, it's reported as a filament
+runout instead.
+
+**Telegram** commands take an optional printer name first — `/pause u1`,
+`/snapshot ender`, `/timelapse u1 list`. Without one they go to the printer
+that's busy, or the USB printer if both or neither are. `/status` lists every
+printer, and every push alert is prefixed with the printer's name.
+
+Prometheus: the AI analysis counters include every printer; the
+`e3m_printer_*` telemetry gauges stay on the USB printer so existing Grafana
+dashboards keep working.
 
 ---
 
@@ -501,13 +550,15 @@ Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `TELEGRAM_ALLOWED_CHATS` (chat
 | `/status` | Monitoring state, temps, progress, lifetime hours |
 | `/ask <question>` | Ask the AI about the live frame (e.g. `/ask is the first layer sticking?`) |
 | `/snapshot` | Live camera photo |
-| `/pause` `/resume` `/cooldown` | Printer control over USB |
+| `/pause` `/resume` `/cooldown` | Printer control (USB or network) |
 | `/go` `/stop` | Start / stop monitoring |
 | `/autostart on\|off` | Toggle auto-start-on-print |
 | `/maintenance` | Print hours + upkeep status |
 | `/help` | List commands |
 
 On completion the bot also auto-sends a report: stats, final photo, and the timelapse video.
+
+With [network printers](#network-printers-snapmaker-u1--klipper) configured, any command can name a printer first: `/pause u1`, `/snapshot ender`.
 
 ---
 
@@ -562,6 +613,7 @@ Ender3Monitor/
 │   ├── config.py           # Configuration loaded from .env
 │   ├── gcode_index.py      # Slicer-aware status — index sliced G-code, follow it live
 │   ├── printer.py          # USB serial G-code control (temps, Z, progress, pause/cooldown)
+│   ├── moonraker.py        # Klipper/Moonraker printers over Wi-Fi + built-in camera (Snapmaker U1)
 │   ├── push.py             # ntfy / Discord / Telegram notifications + media
 │   ├── telegram_bot.py     # Interactive Telegram command bot (/status, /ask, …)
 │   ├── maintenance.py      # Print-hours + health tracking (reminders, clog trend)

@@ -38,3 +38,16 @@ class MonitorMetrics:
         self.confidence_histogram.observe(confidence)
         if failure_type and failure_type != "none" and confidence >= threshold:
             self.failures_detected.labels(failure_type=failure_type).inc()
+
+
+_shared = None
+
+
+def shared_metrics() -> MonitorMetrics:
+    """One MonitorMetrics per process. Prometheus refuses to register the same
+    metric twice, and with several printers there is one Monitor each; their
+    analyses all count toward these totals."""
+    global _shared
+    if _shared is None:
+        _shared = MonitorMetrics()
+    return _shared

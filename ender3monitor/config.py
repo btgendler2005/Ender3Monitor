@@ -1,12 +1,39 @@
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 from dotenv import load_dotenv
 
 # Project root is one level up from this package directory, so .env loads
 # correctly no matter which directory the app is launched from.
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+_PROJECT_ROOT = _ENV_PATH.parent
+
+
+def slugify(name: str) -> str:
+    """'Snapmaker U1' → 'snapmaker-u1' (stable printer id for URLs/paths)."""
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-") or "printer"
+
+
+def parse_network_printers(raw: str) -> List[tuple]:
+    """MOONRAKER_PRINTERS → [(name, url), …].
+
+    Comma-separated `Name=host` entries, e.g. `Snapmaker U1=10.0.0.164`.
+    A bare host is allowed too (named after the host).
+    """
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            name, url = (x.strip() for x in part.split("=", 1))
+        else:
+            name, url = part, part
+        if url:
+            out.append((name or url, url))
+    return out
 
 
 def _parse_flip(value: str) -> Optional[int]:
@@ -105,6 +132,48 @@ class Config:
     telegram_chat_id: str
     telegram_allowed_chats: str  # comma-separated chat IDs allowed to send commands
 
+    # ── Which printer this config drives (one Monitor per printer) ──
+    # The .env describes the primary (USB) printer; network printers listed in
+    # MOONRAKER_PRINTERS each get a derived copy (see printer_configs()).
+    printer_name: str = "Ender 3"
+    printer_id: str = "ender-3"
+    printer_backend: str = "serial"     # "serial" | "moonraker"
+    moonraker_url: str = ""
+    # Where this printer's settings.json / history / maintenance.json live.
+    # "" = the project root (the primary printer, as before multi-printer).
+    data_dir: str = ""
+    network_printers: str = ""          # raw MOONRAKER_PRINTERS
+
+    @property
+    def is_network(self) -> bool:
+        return self.printer_backend == "moonraker"
+
+    def printer_configs(self) -> List["Config"]:
+        """This config (the primary printer) plus one per network printer.
+
+        Network printers share every secret and AI setting, but get their own
+        data folder under printers/<id>/ so settings, history, maintenance hours
+        and timelapses never mix, and have no USB/SD-card concerns.
+        """
+        out = [self]
+        seen = {self.printer_id}
+        for name, url in parse_network_printers(self.network_printers):
+            pid = slugify(name)
+            while pid in seen:
+                pid += "-2"
+            seen.add(pid)
+            data_dir = _PROJECT_ROOT / "printers" / pid
+            out.append(replace(
+                self,
+                printer_name=name, printer_id=pid,
+                printer_backend="moonraker", moonraker_url=url,
+                printer_port="", data_dir=str(data_dir),
+                timelapse_dir=str(data_dir / "timelapse_frames"),
+                gcode_volume_root="", gcode_watch_paths="",
+                camera_index=-1, camera_flip=None,
+            ))
+        return out
+
     @classmethod
     def from_env(cls) -> "Config":
         # Load the project's .env explicitly so it works from any cwd.
@@ -164,4 +233,7 @@ class Config:
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
             telegram_allowed_chats=os.getenv("TELEGRAM_ALLOWED_CHATS", "").strip(),
+            printer_name=os.getenv("PRINTER_NAME", "Ender 3").strip() or "Ender 3",
+            printer_id=slugify(os.getenv("PRINTER_NAME", "Ender 3").strip() or "Ender 3"),
+            network_printers=os.getenv("MOONRAKER_PRINTERS", "").strip(),
         )

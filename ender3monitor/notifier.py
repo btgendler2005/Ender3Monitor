@@ -28,6 +28,8 @@ class EmailNotifier:
         self.sender = sender
         self.recipient = recipient
         self.muted = False   # runtime toggle (settings: email_notifications)
+        # Set when more than one printer is monitored: "[Ender3Monitor · U1]".
+        self.tag = "Ender3Monitor"
 
     @property
     def enabled(self) -> bool:
@@ -38,7 +40,7 @@ class EmailNotifier:
         if not self.enabled:
             return
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        subject = f"[Ender3Monitor] 3D Print Failure Detected – {result.failure_type}"
+        subject = f"[{self.tag}] 3D Print Failure Detected – {result.failure_type}"
 
         body = f"""3D Print Failure Alert
 
@@ -75,7 +77,7 @@ Please check your printer immediately.
         if not self.enabled:
             return
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        subject = "[Ender3Monitor] 3D Print Appears Complete"
+        subject = f"[{self.tag}] 3D Print Appears Complete"
 
         body = f"""3D Print Completion Notice
 

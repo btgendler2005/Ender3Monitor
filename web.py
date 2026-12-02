@@ -25,7 +25,8 @@ import traceback
 from contextlib import asynccontextmanager
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
-from typing import Optional, Set
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Set
 
 import cv2
 import numpy as np
@@ -41,6 +42,7 @@ log = logging.getLogger("ender3monitor")
 from ender3monitor.camera import CameraManager
 from ender3monitor.camera_worker import FrameExchange, capture_worker, frame_shm_size
 from ender3monitor.config import Config
+from ender3monitor.moonraker import MoonrakerCamera
 from ender3monitor.telegram_bot import TelegramBot
 from ender3monitor.settings import Settings
 from ender3monitor import ops_metrics as ops
@@ -53,8 +55,36 @@ _MP_CTX = mp.get_context("spawn")
 # ── global state ──────────────────────────────────────────────────────────────
 
 _config: Optional[Config] = None
-_monitor: Optional[Monitor] = None
-_clients: Set[WebSocket] = set()
+_monitor: Optional[Monitor] = None      # the primary printer's monitor
+_clients: Dict[WebSocket, str] = {}     # browser → id of the printer it shows
+
+
+@dataclass
+class _Slot:
+    """One monitored printer: its Monitor and its camera stream.
+
+    The primary (USB) printer's stream is a StreamCapture over a local
+    webcam; a network printer's is a MoonrakerCamera over its built-in one.
+    Both expose the same methods, so routes treat them alike."""
+    id: str
+    name: str
+    monitor: Monitor
+    stream: Any
+    network: bool = False
+
+
+_slots: Dict[str, _Slot] = {}           # insertion order = display order
+
+
+def _primary_slot() -> Optional[_Slot]:
+    return next(iter(_slots.values()), None)
+
+
+def _slot(printer: Optional[str] = None) -> Optional[_Slot]:
+    """The printer a request is about (?printer=<id>), default the primary."""
+    if printer and printer in _slots:
+        return _slots[printer]
+    return _primary_slot()
 _telegram: Optional[TelegramBot] = None
 DEFAULT_PORT = 8080
 
@@ -298,6 +328,10 @@ class StreamCapture:
         with self._lock:
             return self._latest_jpeg
 
+    def jpeg_seq(self) -> int:
+        with self._lock:
+            return self._jpeg_seq
+
     def jpeg_age(self) -> float:
         """Seconds since the latest jpeg was encoded (inf if none yet)."""
         with self._lock:
@@ -374,8 +408,9 @@ def _resolve_stream_index() -> int:
 
 # ── Telegram command handlers ─────────────────────────────────────────────────
 
-def _printer_status_lines() -> list:
-    pr = _monitor.printer.status if _monitor else None
+def _printer_status_lines(mon=None) -> list:
+    mon = mon or _monitor
+    pr = mon.printer.status if mon else None
     if not (pr and pr.connected):
         return ["Printer: not connected"]
     def t(v, tgt):
@@ -384,13 +419,16 @@ def _printer_status_lines() -> list:
     if pr.filament_runout:
         lines.append("🧵 Paused — filament runout")
     elif pr.filament_change_pause:
-        lines.append("🎨 Paused — change filament (M600)")
+        lines.append("🎨 Paused — waiting on you (filament change / printer pause)"
+                     if mon.config.is_network else "🎨 Paused — change filament (M600)")
     if pr.printing and pr.progress is not None:
         d = pr.as_dict()
         extra = []
         if d.get("layer_str"):     extra.append("layer " + d['layer_str'])
         if d.get("elapsed_str"):   extra.append(d['elapsed_str'] + " elapsed")
         if d.get("remaining_str"): extra.append("~" + d['remaining_str'] + " left")
+        if d.get("job_name"):
+            lines.append(f"Job: {d['job_name']}")
         lines.append(f"Progress: {pr.progress*100:.1f}%   " + "   ".join(extra))
         if d.get("feature"):
             lines.append(f"Printing: {d['feature']}")
@@ -401,97 +439,151 @@ def _printer_status_lines() -> list:
     return lines
 
 
+# ── Which printer a Telegram command is for ──
+# Every command takes an optional printer name first: `/pause u1`,
+# `/snapshot ender`. Without one, a command goes to the only printer that is
+# busy (printing or being monitored), else to the primary printer.
+
+def _tg_match_slot(word: str):
+    w = (word or "").lower().strip()
+    if not w:
+        return None
+    for s in _slots.values():
+        if w in (s.id, s.name.lower()) or s.id.startswith(w) or \
+                s.name.lower().replace(" ", "").startswith(w) or \
+                w in s.name.lower().split():
+            return s
+    return None
+
+
+def _tg_pick(args):
+    """(slot, remaining args) for a command's optional leading printer name."""
+    if args and len(_slots) > 1:
+        s = _tg_match_slot(args[0])
+        if s is not None:
+            return s, list(args[1:])
+    busy = [s for s in _slots.values()
+            if s.monitor._running or (s.monitor.printer.connected
+                                      and s.monitor.printer.status.printing)]
+    if len(busy) == 1:
+        return busy[0], list(args)
+    return _primary_slot(), list(args)
+
+
+def _tg_label(slot) -> str:
+    return f"{slot.name}: " if len(_slots) > 1 else ""
+
+
 def _tg_status(args):
-    s = _state()
-    out = ["*Ender3Monitor*", f"Status: {s.get('status')}",
-           f"Frames: {s.get('frame_count', 0)}   Failures: {s.get('failure_count', 0)}"]
-    ft = s.get("failure_type")
-    if ft and ft not in ("none", "no_printer"):
-        out.append(f"Last: {ft} ({(s.get('confidence') or 0)*100:.0f}%)")
-    out += _printer_status_lines()
-    life = s.get("printer", {}).get("lifetime_str")
-    out.append(f"Lifetime: {life} (printer)" if life
-               else f"Lifetime: {_monitor.maintenance.total_hours:.1f} h (tracked)")
-    return "\n".join(out)
+    if len(_slots) > 1 and args:
+        s = _tg_match_slot(args[0])
+        targets = [s] if s else list(_slots.values())
+    else:
+        targets = list(_slots.values())
+    out = []
+    for slot in targets:
+        s = _state(slot)
+        mon = slot.monitor
+        head = f"*{slot.name}*" if len(_slots) > 1 else "*Ender3Monitor*"
+        block = [head, f"Status: {s.get('status')}",
+                 f"Frames: {s.get('frame_count', 0)}   Failures: {s.get('failure_count', 0)}"]
+        ft = s.get("failure_type")
+        if ft and ft not in ("none", "no_printer"):
+            block.append(f"Last: {ft} ({(s.get('confidence') or 0)*100:.0f}%)")
+        block += _printer_status_lines(mon)
+        life = s.get("printer", {}).get("lifetime_str")
+        block.append(f"Lifetime: {life} (printer)" if life
+                     else f"Lifetime: {mon.maintenance.total_hours:.1f} h (tracked)")
+        out.append("\n".join(block))
+    return "\n\n".join(out) if out else "Not ready."
 
 
 def _tg_snapshot(args):
-    jpeg = _stream.latest_jpeg() if _stream else None
-    return ("photo", jpeg, "📷 Live snapshot")
+    slot, _ = _tg_pick(args)
+    jpeg = slot.stream.latest_jpeg() if slot and slot.stream else None
+    return ("photo", jpeg, f"📷 {_tg_label(slot)}Live snapshot")
 
 
-def _require_printer():
-    return _monitor and _monitor.printer.connected
+def _tg_printer_action(args, fn_name: str, done: str):
+    slot, _ = _tg_pick(args)
+    if not (slot and slot.monitor.printer.connected):
+        return f"{_tg_label(slot) if slot else ''}Printer not connected."
+    getattr(slot.monitor.printer, fn_name)()
+    return f"{_tg_label(slot)}{done}"
 
 
 def _tg_pause(args):
-    if not _require_printer(): return "Printer not connected."
-    _monitor.printer.pause(); return "⏸ Print paused."
+    return _tg_printer_action(args, "pause", "⏸ Print paused.")
 
 
 def _tg_resume(args):
-    if not _require_printer(): return "Printer not connected."
-    _monitor.printer.resume(); return "▶️ Print resumed."
+    return _tg_printer_action(args, "resume", "▶️ Print resumed.")
 
 
 def _tg_cooldown(args):
-    if not _require_printer(): return "Printer not connected."
-    _monitor.printer.cooldown(); return "❄️ Paused — heaters off."
+    return _tg_printer_action(args, "cooldown", "❄️ Paused — heaters off.")
 
 
 def _tg_go(args):
-    if _monitor is None: return "Not ready."
-    if _monitor._running: return "Already monitoring."
-    provider = _stream.latest_frame if _stream else None
-    cam = _stream.index if _stream else None
-    _monitor.start(camera_index=cam, frame_provider=provider)
-    return "▶️ Monitoring started."
+    slot, _ = _tg_pick(args)
+    if slot is None: return "Not ready."
+    if slot.monitor._running: return f"{_tg_label(slot)}Already monitoring."
+    slot.monitor.start(camera_index=slot.stream.index if slot.stream else None,
+                       frame_provider=slot.stream.latest_frame if slot.stream else None)
+    return f"▶️ {_tg_label(slot)}Monitoring started."
 
 
 def _tg_stop(args):
-    if _monitor is None: return "Not ready."
-    _monitor.stop(); return "⏹ Monitoring stopped."
+    slot, _ = _tg_pick(args)
+    if slot is None: return "Not ready."
+    slot.monitor.stop(); return f"⏹ {_tg_label(slot)}Monitoring stopped."
 
 
 def _tg_maintenance(args):
-    if _monitor is None:
+    slot, _ = _tg_pick(args)
+    if slot is None:
         return "Not ready."
-    lines = [_monitor.maintenance.summary()]
-    life = _monitor.printer.status.as_dict().get("lifetime_str") if _monitor.printer.connected else None
+    mon = slot.monitor
+    lines = [_tg_label(slot) + mon.maintenance.summary()]
+    life = mon.printer.status.as_dict().get("lifetime_str") if mon.printer.connected else None
     if life:
-        lines.append(f"Printer lifetime (EEPROM): {life}")
+        lines.append(f"Printer lifetime: {life}")
     return "\n".join(lines)
 
 
 def _tg_history(args):
     """/history → the last 5 recorded prints (date, name, outcome, duration, cost)."""
-    store = getattr(_monitor, "history", None)
+    slot, _ = _tg_pick(args)
+    store = getattr(slot.monitor, "history", None) if slot else None
     if store is None:
         return "Not ready."
     from ender3monitor.history import format_recent
-    return format_recent(store, limit=5)
+    return _tg_label(slot) + format_recent(store, limit=5)
 
 
 def _tg_autostart(args):
-    if _monitor is None:
+    slot, args = _tg_pick(args)
+    if slot is None:
         return "Not ready."
+    mon = slot.monitor
     arg = (args[0].lower() if args else "")
     if arg in ("on", "off"):
-        _monitor.settings.update({"auto_start_on_print": arg == "on"})
-    return f"Auto-start is {'ON' if _monitor.auto_start_enabled else 'OFF'}."
+        mon.settings.update({"auto_start_on_print": arg == "on"})
+    return f"{_tg_label(slot)}Auto-start is {'ON' if mon.auto_start_enabled else 'OFF'}."
 
 
 def _tg_ask(args):
     """Free-form question about the live frame, answered by the vision model."""
-    if _monitor is None or _stream is None:
+    slot, args = _tg_pick(args)
+    if slot is None or slot.stream is None:
         return "Not ready."
     question = " ".join(args).strip()
     if not question:
         return "Ask me something about the print, e.g. `/ask is the first layer sticking?`"
-    frame = _stream.latest_frame()
+    frame = slot.stream.latest_frame()
     if frame is None:
         return "No camera frame available right now."
-    return _monitor.analyzer.ask(frame, question)
+    return _tg_label(slot) + slot.monitor.analyzer.ask(frame, question)
 
 
 _TIMELAPSE_LIST_SIZE = 3
@@ -509,8 +601,8 @@ def _read_mp4_as_video_reply(mp4: str, caption: str):
     return ("video", blob, caption)
 
 
-def _tg_timelapse_list(args):
-    sessions = _monitor.timelapse.list_sessions(limit=_TIMELAPSE_LIST_SIZE)
+def _tg_timelapse_list(mon):
+    sessions = mon.timelapse.list_sessions(limit=_TIMELAPSE_LIST_SIZE)
     if not sessions:
         return "No timelapse sessions yet."
     items = [f"Last {len(sessions)} timelapse session(s) — "
@@ -528,12 +620,12 @@ def _tg_timelapse_list(args):
     return items
 
 
-def _tg_timelapse_pick(index: int):
-    sessions = _monitor.timelapse.list_sessions(limit=_TIMELAPSE_LIST_SIZE)
+def _tg_timelapse_pick(mon, index: int):
+    sessions = mon.timelapse.list_sessions(limit=_TIMELAPSE_LIST_SIZE)
     if not (1 <= index <= len(sessions)):
         return f"No session #{index}. Run /timelapse list to see the available ones."
     session = sessions[index - 1]
-    mp4 = _monitor.compile_timelapse_session(session["path"])
+    mp4 = mon.compile_timelapse_session(session["path"])
     if not mp4:
         return f"Session {session['name']} has no frames to compile."
     return _read_mp4_as_video_reply(mp4, f"Timelapse — {session['name']}")
@@ -543,30 +635,37 @@ def _tg_timelapse(args):
     """/timelapse           → current/most-recent session, compiled + sent as video
        /timelapse list      → last few sessions with a thumbnail of each's final frame
        /timelapse <n>       → compile + send the n-th session from that list
+       (any of them may start with a printer name: /timelapse u1 list)
     """
-    if _monitor is None:
+    slot, args = _tg_pick(args)
+    if slot is None:
         return "Not ready."
+    mon = slot.monitor
     sub = args[0].lower() if args else ""
     if sub == "list":
-        return _tg_timelapse_list(args)
+        return _tg_timelapse_list(mon)
     if sub.isdigit():
-        return _tg_timelapse_pick(int(sub))
+        return _tg_timelapse_pick(mon, int(sub))
 
-    mp4 = _monitor.compile_timelapse()
+    mp4 = mon.compile_timelapse()
     if not mp4:
         return "No timelapse frames yet — start monitoring a print first."
-    return _read_mp4_as_video_reply(mp4, "Timelapse")
+    return _read_mp4_as_video_reply(mp4, f"{_tg_label(slot)}Timelapse")
 
 
 def _tg_failure_callback(data: str) -> str:
-    """Inline-button press under a failure alert → resolve the pending review."""
+    """Inline-button press under a failure alert → resolve the pending review.
+    The review id is unique, so it finds its own printer."""
     from monitor import parse_failure_review_callback
     parsed = parse_failure_review_callback(data)
-    if parsed is None or _monitor is None:
+    if parsed is None or not _slots:
         return "Unknown button."
     action, review_id = parsed
+    slot = next((s for s in _slots.values()
+                 if (s.monitor.failure_review or {}).get("id") == review_id),
+                _primary_slot())
     ops.telegram_commands_total.labels(f"failure_{action}").inc()
-    res = _monitor.resolve_failure_review(action, review_id)
+    res = slot.monitor.resolve_failure_review(action, review_id)
     icon = {"resume": "▶️", "keep_paused": "⏸", "false_alarm": "🚫"}[action]
     return f"{icon} {res['message']}" if res["ok"] else res["message"]
 
@@ -596,6 +695,11 @@ def _build_telegram_handlers():
                 continue
             lines.append(f"/{cmd} — {desc}")
         lines.append("/help — this list")
+        if len(_slots) > 1:
+            names = ", ".join(f"`{s.id}`" for s in _slots.values())
+            lines.append("")
+            lines.append(f"Printers: {names}. Put one first to pick it, e.g. "
+                         f"`/pause {list(_slots)[-1]}`. /status shows all of them.")
         return "\n".join(lines)
 
     handlers["help"] = (_help, "alias")             # listed manually below
@@ -627,14 +731,32 @@ async def lifespan(app: FastAPI):
     global _config, _monitor, _stream, _telegram
     _install_shutdown_hook()
     _config = Config.from_env()
-    _monitor = Monitor(_config)
+    configs = _config.printer_configs()
+    multi = len(configs) > 1
+    _slots.clear()
+    for cfg in configs:
+        mon = Monitor(cfg, multi_printer=multi)
+        if cfg.is_network:
+            stream = MoonrakerCamera(
+                cfg.moonraker_url,
+                flip=_FLIP_STR_TO_CODE.get(mon.settings.get("camera_flip")),
+                # Keep the printer's camera awake while there's a print to
+                # watch; it sleeps again when idle and nobody is looking.
+                keep_awake=(lambda m=mon: m._running or (
+                    m.printer.connected and m.printer.status.printing)))
+        else:
+            stream = StreamCapture(_resolve_stream_index(), flip=cfg.camera_flip)
+        stream.start()
+        # Let the printer poller auto-start monitoring using the shared stream.
+        mon.set_default_source(stream.index, stream.latest_frame)
+        _slots[cfg.printer_id] = _Slot(cfg.printer_id, cfg.printer_name, mon, stream,
+                                       network=cfg.is_network)
+        if cfg.is_network:
+            log.info("Network printer %s at %s", cfg.printer_name, cfg.moonraker_url)
+    primary = _primary_slot()
+    _monitor, _stream = primary.monitor, primary.stream
     ops.register_system_collector()          # host CPU/mem/disk on the metrics endpoint
     _monitor.metrics.start_server(_config.metrics_port)
-    _stream = StreamCapture(_resolve_stream_index(),
-                            flip=_config.camera_flip)
-    _stream.start()
-    # Let the printer poller auto-start monitoring using the shared stream.
-    _monitor.set_default_source(_stream.index, _stream.latest_frame)
 
     # Interactive Telegram bot (optional)
     if _config.telegram_bot_token:
@@ -642,7 +764,8 @@ async def lifespan(app: FastAPI):
         _telegram = TelegramBot(_config.telegram_bot_token, allowed, _build_telegram_handlers(),
                                 callback_handler=_tg_failure_callback)
         _telegram.start()
-        _monitor.telegram_review_buttons = True   # failure alerts get reply buttons
+        for sl in _slots.values():
+            sl.monitor.telegram_review_buttons = True   # failure alerts get reply buttons
         log.info("Telegram bot started (authorized chats: %s)",
                  allowed if allowed else "none yet — DM the bot to get your chat ID")
 
@@ -655,12 +778,11 @@ async def lifespan(app: FastAPI):
         pass
     if _telegram:
         _telegram.stop()
-    if _monitor and _monitor._running:
-        _monitor.stop()
-    if _monitor:
-        _monitor.close()       # disconnect printer / stop temp poller
-    if _stream:
-        _stream.stop()
+    for sl in _slots.values():
+        if sl.monitor._running:
+            sl.monitor.stop()
+        sl.monitor.close()     # disconnect printer / stop temp poller
+        sl.stream.stop()
 
 
 app = FastAPI(title="Ender3Monitor", lifespan=lifespan)
@@ -771,48 +893,65 @@ app.add_middleware(_MetricsMiddleware)
 _PUSH_CHECK_INTERVAL = 0.5   # how often state is checked for changes
 _PUSH_KEEPALIVE = 10.0       # resend unchanged state at least this often
 _WS_SEND_TIMEOUT = 2.0       # a client slower than this is dropped, not waited on
-_last_push_msg: Optional[str] = None
-_last_push_time = 0.0
+_last_push: Dict[WebSocket, tuple] = {}   # client → (last msg, monotonic time)
 
 
-async def _send_all(msg: str) -> None:
-    """Send `msg` to every browser concurrently; drop clients that fail or stall."""
-    global _last_push_msg, _last_push_time
-    _last_push_msg, _last_push_time = msg, time.monotonic()
-    clients = list(_clients)
-    if not clients:
+async def _send_each(msgs: Dict[WebSocket, str], force: bool = False) -> None:
+    """Send each browser its message concurrently; drop clients that fail or
+    stall. Unchanged messages are skipped unless `force` or the keepalive lapsed."""
+    now = time.monotonic()
+    todo = []
+    for ws, msg in msgs.items():
+        last = _last_push.get(ws)
+        if force or last is None or last[0] != msg or now - last[1] >= _PUSH_KEEPALIVE:
+            todo.append((ws, msg))
+    if not todo:
         return
     results = await asyncio.gather(
-        *(asyncio.wait_for(ws.send_text(msg), _WS_SEND_TIMEOUT) for ws in clients),
+        *(asyncio.wait_for(ws.send_text(msg), _WS_SEND_TIMEOUT) for ws, msg in todo),
         return_exceptions=True,
     )
-    for ws, res in zip(clients, results):
+    for (ws, msg), res in zip(todo, results):
         if isinstance(res, BaseException):
-            _clients.discard(ws)
+            _clients.pop(ws, None)
+            _last_push.pop(ws, None)
+        else:
+            _last_push[ws] = (msg, now)
     ops.ws_clients.set(len(_clients))
+
+
+def _messages_for_clients() -> Dict[WebSocket, str]:
+    """Each client gets the state of the printer it is viewing (computed once
+    per printer, not once per client)."""
+    cache: Dict[str, str] = {}
+    out = {}
+    for ws, pid in list(_clients.items()):
+        sl = _slot(pid)
+        key = sl.id if sl else ""
+        if key not in cache:
+            cache[key] = json.dumps(_state(sl))
+        out[ws] = cache[key]
+    return out
 
 
 async def _push_loop() -> None:
     """Push state to connected browsers as soon as it changes.
 
-    Checks every 0.5 s but only sends when the serialized state differs from
-    the last push (or the keepalive lapses), so status/temperature changes
-    reach the UI ~4x sooner than the old fixed 2 s push while idle traffic —
-    and browser re-renders — drop to almost nothing.
+    Checks every 0.5 s but only sends when a client's serialized state differs
+    from the last one it got (or the keepalive lapses), so status/temperature
+    changes reach the UI quickly while idle traffic — and browser re-renders —
+    drop to almost nothing.
     """
     while True:
         await asyncio.sleep(_PUSH_CHECK_INTERVAL)
         if not _clients:
             continue
-        msg = json.dumps(_state())
-        if (msg != _last_push_msg
-                or time.monotonic() - _last_push_time >= _PUSH_KEEPALIVE):
-            await _send_all(msg)
+        await _send_each(_messages_for_clients())
 
 
-def _failure_review_state() -> Optional[dict]:
+def _failure_review_state(sl: _Slot) -> Optional[dict]:
     """The pending failure review for the UI — everything but the JPEG bytes."""
-    fr = _monitor.failure_review
+    fr = sl.monitor.failure_review
     if fr is None:
         return None
     return {
@@ -821,50 +960,79 @@ def _failure_review_state() -> Optional[dict]:
         "confidence": fr["confidence"],
         "description": fr["description"],
         "timestamp": fr["timestamp"],
-        "image_url": (f"/api/failure/snapshot?t={fr['id']}" if fr.get("jpeg") else None),
+        "image_url": (f"/api/failure/snapshot?printer={sl.id}&t={fr['id']}"
+                      if fr.get("jpeg") else None),
     }
 
 
-def _timelapse_state() -> dict:
+def _timelapse_state(mon: Monitor) -> dict:
     """How this session's timelapse frames are being taken, for the dashboard.
 
     mode: "parked" once the sliced file's snapshot marker has been seen (head
     parked in the same spot every frame), else "layer" (Z-step) or "time".
     """
-    if getattr(_monitor, "_timelapse_synced", False):
+    if getattr(mon, "_timelapse_synced", False):
         mode = "parked"
-    elif getattr(_monitor, "_timelapse_layer_mode", False):
+    elif getattr(mon, "_timelapse_layer_mode", False):
         mode = "layer"
     else:
         mode = "time"
-    return {"mode": mode, "frames": _monitor.timelapse.frame_count}
+    return {"mode": mode, "frames": mon.timelapse.frame_count}
 
 
-def _state() -> dict:
-    if _monitor is None:
+def _printers_summary() -> list:
+    """One line per printer for the dashboard's printer switcher."""
+    out = []
+    for sl in _slots.values():
+        m = sl.monitor
+        st = m.printer.status
+        r = m.last_result
+        out.append({
+            "id": sl.id,
+            "name": sl.name,
+            "network": sl.network,
+            "connected": st.connected,
+            "printing": bool(st.connected and st.printing),
+            "paused": bool(st.connected and (st.paused or st.filament_change_pause)),
+            "progress": st.progress if st.connected and st.printing else None,
+            "running": m._running,
+            "status": m.status,
+            "alert": bool(m.failure_review) or bool(r and r.failure_detected and m._running),
+        })
+    return out
+
+
+def _state(sl: Optional[_Slot] = None) -> dict:
+    sl = sl or _primary_slot()
+    if sl is None:
         return {"status": "starting", "is_running": False}
-    r = _monitor.last_result
+    mon = sl.monitor
+    r = mon.last_result
     return {
-        "status": _monitor.status,
-        "is_running": _monitor._running,
-        "frame_count": _monitor.frame_count,
-        "failure_count": _monitor.failure_count,
+        "printer_id": sl.id,
+        "printer_name": sl.name,
+        "network_printer": sl.network,
+        "printers": _printers_summary(),
+        "status": mon.status,
+        "is_running": mon._running,
+        "frame_count": mon.frame_count,
+        "failure_count": mon.failure_count,
         "confidence": r.confidence if r else 0.0,
         "failure_type": r.failure_type if r else "none",
         "failure_detected": r.failure_detected if r else False,
         "description": r.description if r else "",
         "backend": r.backend if r else "",
-        "camera_index": _monitor.camera.camera_index if _monitor.camera else None,
-        "printer": _monitor.printer.status.as_dict(),
-        "push_channels": _monitor.push.channels(),
-        "auto_start": _monitor.auto_start_enabled,
-        "threshold": _monitor.settings.get("confidence_threshold"),
-        "cost_usd": round(_monitor.session_cost_usd, 4),
-        "events": list(_monitor.events),
-        "failure_review": _failure_review_state(),
-        "false_alarm_count": _monitor.false_alarm_count,
-        "confidence_history": list(_monitor.confidence_history),
-        "timelapse": _timelapse_state(),
+        "camera_index": mon.camera.camera_index if mon.camera else None,
+        "printer": mon.printer.status.as_dict(),
+        "push_channels": mon.push.channels(),
+        "auto_start": mon.auto_start_enabled,
+        "threshold": mon.settings.get("confidence_threshold"),
+        "cost_usd": round(mon.session_cost_usd, 4),
+        "events": list(mon.events),
+        "failure_review": _failure_review_state(sl),
+        "false_alarm_count": mon.false_alarm_count,
+        "confidence_history": list(mon.confidence_history),
+        "timelapse": _timelapse_state(mon),
     }
 
 
@@ -876,18 +1044,28 @@ async def ws_endpoint(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
     await ws.accept()
-    _clients.add(ws)
+    sl = _slot(ws.query_params.get("printer"))
+    _clients[ws] = sl.id if sl else ""
     ops.ws_clients.set(len(_clients))
-    await ws.send_text(json.dumps(_state()))
+    await _send_each({ws: json.dumps(_state(sl))}, force=True)
     try:
         while True:
-            await ws.receive_text()   # keep-alive drain
+            # The page switches printers in place by sending {"printer": id}.
+            text = await ws.receive_text()
+            try:
+                pid = json.loads(text).get("printer")
+            except Exception:
+                pid = None
+            if pid and pid in _slots and ws in _clients:
+                _clients[ws] = pid
+                await _send_each({ws: json.dumps(_state(_slots[pid]))}, force=True)
     except WebSocketDisconnect:
         pass
     finally:
         # Any exit (not only a clean disconnect) must unregister the client,
         # or broadcasts keep trying to write to a dead socket.
-        _clients.discard(ws)
+        _clients.pop(ws, None)
+        _last_push.pop(ws, None)
         ops.ws_clients.set(len(_clients))
 
 
@@ -898,20 +1076,23 @@ class AutoStartBody(BaseModel):
 
 
 @app.post("/api/autostart")
-async def api_autostart(body: AutoStartBody):
-    if _monitor is None:
+async def api_autostart(body: AutoStartBody, printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     # Through Settings so the choice persists (on_change syncs auto_start_enabled).
-    _monitor.settings.update({"auto_start_on_print": body.enabled})
+    mon.settings.update({"auto_start_on_print": body.enabled})
     await _broadcast()
-    return {"auto_start": _monitor.auto_start_enabled}
+    return {"auto_start": mon.auto_start_enabled}
 
 
 _camera_cache: list = []   # last hardware scan result: [(index, w, h), ...]
 
 
 @app.get("/api/cameras")
-async def api_cameras(scan: bool = False):
+async def api_cameras(scan: bool = False, printer: Optional[str] = None):
     """Return available cameras.
 
     If CAMERA_INDEX is set (>= 0), return it immediately without opening
@@ -919,6 +1100,14 @@ async def api_cameras(scan: bool = False):
 
     Pass ?scan=true to force a full hardware scan regardless.
     """
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if sl is not None and sl.network:
+        # Network printers use their own built-in camera — nothing to pick.
+        return {"cameras": [{"index": -1, "width": 1920, "height": 1080,
+                             "name": f"{sl.name} built-in camera"}],
+                "configured": -1, "builtin": True}
     try:
         configured = _config.camera_index if _config else -1
 
@@ -929,7 +1118,7 @@ async def api_cameras(scan: bool = False):
             # refresh. Return the last scan if we have one, otherwise just the
             # camera the stream is already using. The Rescan button passes
             # ?scan=true to force a real hardware scan.
-            current = configured if configured >= 0 else (_stream.index if _stream else 0)
+            current = configured if configured >= 0 else (stream.index if stream else 0)
             cams = _camera_cache or [(current, 1280, 720)]
             return {
                 "cameras": [{"index": i, "width": w, "height": h} for i, w, h in cams],
@@ -938,8 +1127,8 @@ async def api_cameras(scan: bool = False):
 
         # Pause the persistent capture so the scan has exclusive access to the
         # camera hardware, then give it a moment to release its handle.
-        if _stream:
-            _stream.set_paused(True)
+        if stream:
+            stream.set_paused(True)
         await asyncio.sleep(0.4)
         try:
             loop = asyncio.get_running_loop()
@@ -951,16 +1140,16 @@ async def api_cameras(scan: bool = False):
             log.warning("Camera scan timed out")
             return JSONResponse({"error": "Camera scan timed out", "cameras": [], "configured": configured})
         finally:
-            if _stream:
-                _stream.set_paused(False)
+            if stream:
+                stream.set_paused(False)
         _camera_cache[:] = cameras
         return {
             "cameras": [{"index": i, "width": w, "height": h} for i, w, h in cameras],
-            "configured": configured if configured >= 0 else (_stream.index if _stream else 0),
+            "configured": configured if configured >= 0 else (stream.index if stream else 0),
         }
     except Exception:
-        if _stream:
-            _stream.set_paused(False)
+        if stream:
+            stream.set_paused(False)
         log.error("Unhandled error in /api/cameras:\n%s", traceback.format_exc())
         return JSONResponse({"error": "Internal error — see server log", "cameras": [], "configured": -1})
 
@@ -973,53 +1162,64 @@ async def _broadcast() -> None:
     """Push current state to every connected browser immediately."""
     if not _clients:
         return
-    await _send_all(json.dumps(_state()))
+    await _send_each(_messages_for_clients(), force=True)
 
 
 @app.post("/api/start")
-async def api_start(body: StartBody = StartBody()):
-    if _monitor is None:
+async def api_start(body: StartBody = StartBody(), printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     cam = body.camera_index
     if cam is None and _config and _config.camera_index >= 0:
         cam = _config.camera_index
+    if sl.network:
+        cam = None   # built-in camera; no local index to switch to
 
     # Point the persistent capture at the chosen camera (if specified), then
     # hand the monitor that same capture as its frame source — no second handle.
     loop = asyncio.get_running_loop()
-    if _stream is not None and cam is not None and cam != _stream.index:
+    if stream is not None and cam is not None and cam != stream.index:
         # set_index sleeps while the old worker is torn down — keep that off
         # the event loop so the stream and websocket don't freeze meanwhile.
-        await loop.run_in_executor(None, _stream.set_index, cam)
+        await loop.run_in_executor(None, stream.set_index, cam)
         await asyncio.sleep(0.5)   # let the new camera produce a first frame
 
-    provider = _stream.latest_frame if _stream is not None else None
-    cam_for_monitor = cam if cam is not None else (_stream.index if _stream else None)
+    provider = stream.latest_frame if stream is not None else None
+    cam_for_monitor = cam if cam is not None else (stream.index if stream else None)
 
     await loop.run_in_executor(
         None,
-        lambda: _monitor.start(camera_index=cam_for_monitor, frame_provider=provider),
+        lambda: mon.start(camera_index=cam_for_monitor, frame_provider=provider),
     )
     await _broadcast()
-    return _state()
+    return _state(sl)
 
 
 @app.post("/api/stop")
-async def api_stop():
-    if _monitor is None:
+async def api_stop(printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, _monitor.stop)
+    await loop.run_in_executor(None, mon.stop)
     await _broadcast()
-    return _state()
+    return _state(sl)
 
 
 @app.post("/api/timelapse")
-async def api_timelapse():
-    if _monitor is None:
+async def api_timelapse(printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     loop = asyncio.get_running_loop()
-    path = await loop.run_in_executor(None, _monitor.compile_timelapse)
+    path = await loop.run_in_executor(None, mon.compile_timelapse)
     if not path:
         return JSONResponse(
             {"error": "No frames to compile yet — start monitoring first.", "file": None}
@@ -1032,11 +1232,14 @@ class PrinterActionBody(BaseModel):
 
 
 @app.post("/api/printer")
-async def api_printer(body: PrinterActionBody):
+async def api_printer(body: PrinterActionBody, printer: Optional[str] = None):
     """Manual printer control over USB."""
-    if _monitor is None:
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
-    pr = _monitor.printer
+    pr = mon.printer
     if not pr.connected:
         return JSONResponse({"error": "Printer not connected"}, 409)
 
@@ -1062,9 +1265,12 @@ class FailureResolveBody(BaseModel):
 
 
 @app.get("/api/failure/snapshot")
-async def api_failure_snapshot():
+async def api_failure_snapshot(printer: Optional[str] = None):
     """The frame that triggered the pending failure review."""
-    fr = _monitor.failure_review if _monitor is not None else None
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    fr = mon.failure_review if mon is not None else None
     if fr is None or not fr.get("jpeg"):
         return JSONResponse({"error": "no failure snapshot"}, 404)
     return Response(fr["jpeg"], media_type="image/jpeg",
@@ -1072,9 +1278,12 @@ async def api_failure_snapshot():
 
 
 @app.post("/api/failure/resolve")
-async def api_failure_resolve(body: FailureResolveBody):
+async def api_failure_resolve(body: FailureResolveBody, printer: Optional[str] = None):
     """Answer the pending failure review: resume, keep paused, or false alarm."""
-    if _monitor is None:
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     from monitor import FAILURE_REVIEW_ACTIONS
     action = (body.action or "").lower()
@@ -1082,23 +1291,27 @@ async def api_failure_resolve(body: FailureResolveBody):
         return JSONResponse({"error": f"unknown action '{action}'"}, 400)
 
     loop = asyncio.get_running_loop()
-    res = await loop.run_in_executor(None, _monitor.resolve_failure_review, action)
+    res = await loop.run_in_executor(None, mon.resolve_failure_review, action)
     await _broadcast()
     if not res["ok"]:
         return JSONResponse({"error": res["message"]}, 409)
     return {"message": res["message"]}
 
 
-def _timelapse_dir() -> Path:
-    return Path(_config.timelapse_dir).resolve() if _config else Path("timelapse_frames").resolve()
+def _timelapse_dir(mon: Optional[Monitor] = None) -> Path:
+    cfg = mon.config if mon is not None else _config
+    return Path(cfg.timelapse_dir).resolve() if cfg else Path("timelapse_frames").resolve()
 
 
 @app.get("/download/timelapse")
-async def download_timelapse(name: Optional[str] = None):
+async def download_timelapse(name: Optional[str] = None, printer: Optional[str] = None):
     """Download a compiled timelapse MP4. With ?name=…, serves that file;
     otherwise serves the most recently compiled one. Path-traversal safe —
     only .mp4 files directly inside the timelapse dir are served."""
-    base = _timelapse_dir()
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    base = _timelapse_dir(mon)
     if name:
         # Reduce to a bare filename so "../" etc. can't escape the directory
         candidate = (base / Path(name).name).resolve()
@@ -1117,8 +1330,8 @@ async def download_timelapse(name: Optional[str] = None):
 
 # ── Print history ─────────────────────────────────────────────────────────────
 
-def _history_store():
-    return getattr(_monitor, "history", None) if _monitor is not None else None
+def _history_store(mon: Optional[Monitor]):
+    return getattr(mon, "history", None) if mon is not None else None
 
 
 def _history_thumb_file(store, rec: Optional[dict]) -> Optional[Path]:
@@ -1134,14 +1347,14 @@ def _history_thumb_file(store, rec: Optional[dict]) -> Optional[Path]:
     return candidate
 
 
-def _history_public(store, rec: dict) -> dict:
+def _history_public(store, rec: dict, mon: Optional[Monitor] = None) -> dict:
     """A record as the UI sees it, plus what is actually still on disk."""
     out = dict(rec)
     out["has_thumbnail"] = _history_thumb_file(store, rec) is not None
     tl = rec.get("timelapse")
     tl_ok = False
     if tl and isinstance(tl, str):
-        base = _timelapse_dir()
+        base = _timelapse_dir(mon)
         cand = (base / Path(tl).name).resolve()
         tl_ok = cand.parent == base and cand.suffix == ".mp4" and cand.is_file()
     out["timelapse_available"] = tl_ok
@@ -1149,28 +1362,37 @@ def _history_public(store, rec: dict) -> dict:
 
 
 @app.get("/api/history")
-async def api_history():
+async def api_history(printer: Optional[str] = None):
     """All recorded prints, newest first, without their event logs."""
-    store = _history_store()
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    store = _history_store(mon)
     if store is None:
         return JSONResponse({"error": "not initialised"}, 503)
-    return {"prints": [_history_public(store, r) for r in store.list()]}
+    return {"prints": [_history_public(store, r, mon) for r in store.list()]}
 
 
 @app.get("/api/history/{record_id}")
-async def api_history_get(record_id: str):
-    store = _history_store()
+async def api_history_get(record_id: str, printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    store = _history_store(mon)
     if store is None:
         return JSONResponse({"error": "not initialised"}, 503)
     rec = store.get(record_id)
     if rec is None:
         return JSONResponse({"error": "Print not found."}, 404)
-    return _history_public(store, rec)
+    return _history_public(store, rec, mon)
 
 
 @app.get("/api/history/{record_id}/thumb")
-async def api_history_thumb(record_id: str):
-    store = _history_store()
+async def api_history_thumb(record_id: str, printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    store = _history_store(mon)
     if store is None:
         return JSONResponse({"error": "not initialised"}, 503)
     # The file is looked up via the stored record, never built from the URL.
@@ -1182,8 +1404,11 @@ async def api_history_thumb(record_id: str):
 
 
 @app.delete("/api/history/{record_id}")
-async def api_history_delete(record_id: str):
-    store = _history_store()
+async def api_history_delete(record_id: str, printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    store = _history_store(mon)
     if store is None:
         return JSONResponse({"error": "not initialised"}, 503)
     if not store.delete(record_id):
@@ -1192,62 +1417,79 @@ async def api_history_delete(record_id: str):
 
 
 @app.get("/api/status")
-async def api_status():
-    return _state()
+async def api_status(printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    return _state(sl)
 
 
 @app.get("/api/temps")
-async def api_temps():
+async def api_temps(printer: Optional[str] = None):
     """Temperature history for the dashboard chart (kept out of the websocket
     state so pushes stay small). Rows: [unix_ts, nozzle, nozzle_target, bed,
     bed_target], oldest first."""
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
     from ender3monitor.printer import TEMP_HISTORY_SECONDS
-    samples = _monitor.printer.temp_history() if _monitor is not None else []
+    samples = mon.printer.temp_history() if mon is not None else []
     return {"window_seconds": TEMP_HISTORY_SECONDS, "now": time.time(),
             "samples": samples}
 
 
 @app.post("/api/events/clear")
-async def api_events_clear():
-    if _monitor is None:
+async def api_events_clear(printer: Optional[str] = None):
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
-    _monitor.events.clear()
+    mon.events.clear()
     await _broadcast()
     return {"cleared": True}
 
 
 @app.get("/api/settings")
-async def api_settings_get():
+async def api_settings_get(printer: Optional[str] = None):
     """Schema + current values for the settings panel.
 
     Only ever returns the non-secret allowlist (Settings has no secret keys).
     `info` carries read-only context — never credentials.
     """
-    if _monitor is None or _config is None:
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None or _config is None:
         return JSONResponse({"error": "not initialised"}, 503)
     model = (_config.anthropic_model if _config.analyzer_backend == "anthropic"
              else _config.ollama_model)
     return {
         "schema": Settings.schema_public(),
-        "values": _monitor.settings.public_dict(),
+        "values": mon.settings.public_dict(),
         "info": {
             "backend": _config.analyzer_backend,
             "model": model,
             "camera_index": _config.camera_index,
             "auth_enabled": _auth_enabled(),
+            "printer_name": sl.name,
+            "network_printer": sl.network,
         },
     }
 
 
 @app.post("/api/settings")
-async def api_settings_post(request: Request):
+async def api_settings_post(request: Request, printer: Optional[str] = None):
     """Validate + apply a batch of setting changes.
 
     Every key is validated server-side by Settings.update against the schema;
     unknown or out-of-range values are rejected and never stored. Only schema
     keys exist, so there is no path to read or write a secret here.
     """
-    if _monitor is None:
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if mon is None:
         return JSONResponse({"error": "not initialised"}, 503)
     try:
         body = await request.json()
@@ -1256,18 +1498,18 @@ async def api_settings_post(request: Request):
     if not isinstance(body, dict):
         return JSONResponse({"error": "expected a JSON object of key→value"}, 400)
 
-    applied, errors, restart_required = _monitor.settings.update(body)
+    applied, errors, restart_required = mon.settings.update(body)
 
     # camera_flip's stream side is web-owned (the monitor handled CLI camera).
-    if "camera_flip" in applied and _stream is not None:
-        _stream.flip = _FLIP_STR_TO_CODE.get(applied["camera_flip"])
+    if "camera_flip" in applied and stream is not None:
+        stream.flip = _FLIP_STR_TO_CODE.get(applied["camera_flip"])
 
     await _broadcast()
     return {
         "applied": applied,
         "errors": errors,
         "restart_required": restart_required,
-        "values": _monitor.settings.public_dict(),
+        "values": mon.settings.public_dict(),
     }
 
 
@@ -1276,16 +1518,21 @@ class PreviewBody(BaseModel):
 
 
 @app.post("/api/preview")
-async def api_preview(body: PreviewBody):
+async def api_preview(body: PreviewBody, printer: Optional[str] = None):
     """Switch the live-view camera without starting monitoring — lets the user
     confirm the right camera in the UI before hitting Start."""
-    if _stream is None:
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    if stream is None:
         return JSONResponse({"error": "stream not ready"}, 503)
-    if _monitor and _monitor._running:
+    if sl.network:
+        return JSONResponse({"error": f"{sl.name} uses its built-in camera"}, 409)
+    if mon and mon._running:
         return JSONResponse({"error": "stop monitoring before switching camera"}, 409)
     # Off the event loop: set_index blocks ~0.3 s while the worker restarts.
     await asyncio.get_running_loop().run_in_executor(
-        None, _stream.set_index, body.camera_index)
+        None, stream.set_index, body.camera_index)
     return {"camera_index": body.camera_index}
 
 
@@ -1293,17 +1540,19 @@ _SNAPSHOT_MAX_AGE = 1.0   # seconds; older idle frames trigger a fresh encode
 
 
 @app.get("/snapshot")
-async def snapshot():
+async def snapshot(printer: Optional[str] = None):
     """On-demand JPEG snapshot (single frame from the live buffer).
 
     With no live viewers the buffer is only refreshed every ~2 s, so a stale
     frame triggers a wake-up and a short wait (≤1 s) for a fresh one.
     """
-    data = _stream.latest_jpeg() if _stream else None   # also wakes the encoder
-    if _stream is not None and (data is None or _stream.jpeg_age() > _SNAPSHOT_MAX_AGE):
-        with _stream._lock:
-            seq = _stream._jpeg_seq
-        _, fresh = await _stream.next_jpeg(seq, _SNAPSHOT_MAX_AGE)
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
+    data = stream.latest_jpeg() if stream else None   # also wakes the encoder
+    if stream is not None and (data is None or stream.jpeg_age() > _SNAPSHOT_MAX_AGE):
+        seq = stream.jpeg_seq()
+        _, fresh = await stream.next_jpeg(seq, _SNAPSHOT_MAX_AGE)
         data = fresh or data
     if data is None:
         return Response(status_code=204)
@@ -1311,7 +1560,7 @@ async def snapshot():
                     headers={"Cache-Control": "no-store"})
 
 
-async def _mjpeg_generator():
+async def _mjpeg_generator(src):
     """Yield MJPEG frames from the shared live buffer as they are encoded.
 
     Registers as a viewer so the capture loop runs at full rate (_STREAM_FPS
@@ -1321,13 +1570,13 @@ async def _mjpeg_generator():
     skipped frames when the two clocks drifted. Unchanged frames are never
     resent. The 0.5 s wait timeout bounds how long shutdown can go unnoticed.
     """
-    if _stream is None:
+    if src is None:
         return
-    _stream.add_viewer()
+    src.add_viewer()
     try:
         last_seq = -1
         while not _shutting_down.is_set():
-            seq, frame = await _stream.next_jpeg(last_seq, 0.5)
+            seq, frame = await src.next_jpeg(last_seq, 0.5)
             if frame is None or seq == last_seq:
                 continue
             last_seq = seq
@@ -1341,15 +1590,18 @@ async def _mjpeg_generator():
                 b"\r\n"
             )
     finally:
-        if _stream:
-            _stream.remove_viewer()
+        if src:
+            src.remove_viewer()
 
 
 @app.get("/stream")
-async def stream():
+async def stream(printer: Optional[str] = None):
     """MJPEG live stream — open in any browser or <img src='/stream'>."""
+    sl = _slot(printer)
+    mon = sl.monitor if sl else None
+    stream = sl.stream if sl else None
     return StreamingResponse(
-        _mjpeg_generator(),
+        _mjpeg_generator(stream),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store"},
     )
@@ -1486,6 +1738,21 @@ header{
 }
 .logo{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:700;letter-spacing:-.3px}
 .logo svg{opacity:.85}
+/* Printer switcher — only shown when more than one printer is configured */
+.printer-tabs{display:flex;gap:4px;padding:3px;margin:0 auto 0 20px;
+  background:var(--surf3);border:1px solid var(--border);border-radius:10px;
+  overflow-x:auto;scrollbar-width:none}
+.printer-tabs::-webkit-scrollbar{display:none}
+.printer-tab{display:flex;align-items:center;gap:7px;padding:6px 12px;border:0;
+  border-radius:7px;background:transparent;color:var(--muted);font:inherit;
+  font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer}
+.printer-tab:hover{color:var(--text)}
+.printer-tab.active{background:var(--surf);color:var(--text);box-shadow:var(--shadow)}
+.printer-tab .pt-dot{width:7px;height:7px;border-radius:50%;background:var(--muted);opacity:.5;flex:none}
+.printer-tab .pt-dot.on{background:var(--green);opacity:1}
+.printer-tab .pt-dot.warn{background:var(--amber);opacity:1}
+.printer-tab .pt-dot.fail{background:var(--red);opacity:1}
+.printer-tab .pt-pct{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
 
 .pill{
   display:flex;align-items:center;gap:7px;
@@ -1933,6 +2200,10 @@ body{padding-bottom:calc(84px + env(safe-area-inset-bottom))}
   .set-control input[type=number],.set-control select{width:108px}
   header{padding:12px 16px}
   .logo{font-size:15px}
+  /* Printer tabs drop to their own full-width row under the logo */
+  header{flex-wrap:wrap;row-gap:10px}
+  .printer-tabs{order:3;flex:1 0 100%;margin:0}
+  .printer-tab{flex:1;justify-content:center;padding:7px 9px}
   /* The headline below already says the status in words; keep just the dot */
   .pill{padding:7px}
   #pill-text{display:none}
@@ -1982,8 +2253,9 @@ button.busy { cursor: progress; opacity: .6; }
       <rect x="9" y="13" width="6" height="8" rx="1"/>
       <path d="M9 13h6"/>
     </svg>
-    Ender3Monitor
+    <span id="logo-text">Ender3Monitor</span>
   </div>
+  <div class="printer-tabs" id="printer-tabs" role="tablist" aria-label="Printers" hidden></div>
   <div class="header-right">
     <div class="pill pill-idle" id="pill">
       <div class="dot"></div>
@@ -2063,7 +2335,7 @@ button.busy { cursor: progress; opacity: .6; }
 
   <!-- Camera, with the AI's latest observation as its caption -->
   <div class="card cam-card">
-    <img id="cam" src="/stream" alt="Live camera view of the printer">
+    <img id="cam" src="" alt="Live camera view of the printer">
     <p id="description" style="color:var(--muted);font-style:italic">
       Waiting for first analysis…
     </p>
@@ -2250,12 +2522,63 @@ button.busy { cursor: progress; opacity: .6; }
 <div id="toast"></div>
 
 <script>
+// ── Which printer this page shows (?printer=<id>, remembered per browser) ──
+const PRINTER = new URLSearchParams(location.search).get('printer')
+  || localStorage.getItem('e3m_printer') || '';
+function pq(url) {
+  return PRINTER ? url + (url.includes('?') ? '&' : '?') + 'printer=' + encodeURIComponent(PRINTER) : url;
+}
+// Every API call is about the selected printer: add ?printer= to same-origin
+// /api/ and /download/ requests here instead of at each call site.
+(function() {
+  const _fetch = window.fetch.bind(window);
+  window.fetch = (url, opts) => (typeof url === 'string' && /^\/(api|download)\//.test(url))
+    ? _fetch(pq(url), opts) : _fetch(url, opts);
+})();
+function switchPrinter(id) {
+  if (id === (lastState.printer_id || PRINTER)) return;
+  localStorage.setItem('e3m_printer', id);
+  location.href = '/?printer=' + encodeURIComponent(id);
+}
+function renderPrinterTabs(d) {
+  const box = document.getElementById('printer-tabs');
+  const list = d.printers || [];
+  if (list.length < 2) { box.hidden = true; return; }
+  box.hidden = false;
+  const key = JSON.stringify(list.map(p => [p.id, p.name, p.connected, p.printing, p.paused,
+    p.progress != null ? Math.round(p.progress * 100) : null, p.running, p.alert, d.printer_id]));
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.innerHTML = '';
+  list.forEach(p => {
+    const b = document.createElement('button');
+    b.className = 'printer-tab' + (p.id === d.printer_id ? ' active' : '');
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', p.id === d.printer_id ? 'true' : 'false');
+    const tone = p.alert ? 'fail' : p.paused ? 'warn' : (p.printing || p.running) ? 'on' : '';
+    const dot = document.createElement('span');
+    dot.className = 'pt-dot ' + tone;
+    dot.title = !p.connected ? 'Not connected' : p.alert ? 'Needs attention'
+      : p.paused ? 'Paused' : p.printing ? 'Printing' : 'Idle';
+    b.appendChild(dot);
+    b.appendChild(document.createTextNode(p.name));
+    if (p.printing && p.progress != null) {
+      const pct = document.createElement('span');
+      pct.className = 'pt-pct';
+      pct.textContent = Math.round(p.progress * 100) + '%';
+      b.appendChild(pct);
+    }
+    b.onclick = () => switchPrinter(p.id);
+    box.appendChild(b);
+  });
+}
+
 let ws, lastFrames = -1, camList = [], lastState = {}, lastEventsKey = null, wsWasDown = false;
 
 // ── WebSocket ──────────────────────────────────────────────────────────────
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = new WebSocket(`${proto}://${location.host}${pq('/ws')}`);
   ws.onopen    = () => {
     // Back after a drop (e.g. server restart): the old MJPEG socket died with
     // it and the <img> stays frozen on its last frame unless reopened.
@@ -2278,7 +2601,7 @@ function restartStream() {
   const img = document.getElementById('cam');
   clearTimeout(streamRetry);
   if (document.hidden) return;              // resumed by visibilitychange
-  img.src = '/stream?t=' + Date.now();      // cache-buster forces a new socket
+  img.src = pq('/stream?t=' + Date.now());  // cache-buster forces a new socket
 }
 (function() {
   const img = document.getElementById('cam');
@@ -2307,6 +2630,15 @@ async function busy(id, fn) {
 // ── Render state ───────────────────────────────────────────────────────────
 function render(d) {
   lastState = d;
+  renderPrinterTabs(d);
+  if (d.printer_id) {
+    localStorage.setItem('e3m_printer', d.printer_id);
+    const multi = (d.printers || []).length > 1;
+    document.getElementById('history-btn').href = multi ? '/history?printer=' + encodeURIComponent(d.printer_id) : '/history';
+    // A network printer uses its own built-in camera — no camera picker.
+    const camRow = document.getElementById('cam-select').closest('.cam-select-row');
+    if (camRow && camRow.parentElement) camRow.parentElement.style.display = d.network_printer ? 'none' : '';
+  }
   renderHeadline(d);
 
   // Pill
@@ -2501,7 +2833,8 @@ function renderHeadline(d) {
   document.getElementById('hl-bar').style.display = bar ? 'block' : 'none';
   if (bar) document.getElementById('hl-bar-fill').style.width = (p.progress * 100) + '%';
   document.title = (tone === 'fail' ? '⚠ ' : '') +
-    (p.connected && p.printing && pctStr ? pctStr + ' · ' : '') + 'Ender3Monitor';
+    (p.connected && p.printing && pctStr ? pctStr + ' · ' : '') +
+    ((d.printers || []).length > 1 && d.printer_name ? d.printer_name + ' · ' : '') + 'Ender3Monitor';
 }
 
 // ── Action bar ─────────────────────────────────────────────────────────────
@@ -2658,7 +2991,7 @@ async function doTimelapse() {
   if (data && data.file) {
     toast('Downloading ' + data.file);
     // Content-Disposition: attachment triggers a download without navigating away
-    window.location = '/download/timelapse?name=' + encodeURIComponent(data.file);
+    window.location = pq('/download/timelapse?name=' + encodeURIComponent(data.file));
   } else {
     toast((data && data.error) ? data.error : 'No timelapse to download yet');
   }
@@ -2760,7 +3093,7 @@ async function clearLog() {
 (function() {
   const a = document.getElementById('stream-url');
   if (a) {
-    const url = `${location.protocol}//${location.hostname}:${location.port}/stream`;
+    const url = `${location.protocol}//${location.hostname}:${location.port}${pq('/stream')}`;
     a.href = url;
     a.textContent = url;
   }
@@ -3124,6 +3457,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeSetti
 scanCameras();
 loadTemps();
 connect();
+restartStream();
 </script>
 </body>
 </html>
@@ -3335,6 +3669,19 @@ header{
 </main>
 
 <script>
+// Same printer as the dashboard this page was opened from (?printer=<id>).
+const PRINTER = new URLSearchParams(location.search).get('printer') || '';
+function pq(url) {
+  return PRINTER ? url + (url.includes('?') ? '&' : '?') + 'printer=' + encodeURIComponent(PRINTER) : url;
+}
+(function() {
+  const _fetch = window.fetch.bind(window);
+  window.fetch = (url, opts) => (typeof url === 'string' && /^\/(api|download)\//.test(url))
+    ? _fetch(pq(url), opts) : _fetch(url, opts);
+  document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('a[href="/"]').forEach(a => a.href = pq('/'));
+  });
+})();
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -3373,7 +3720,7 @@ const PHOTO_ICON = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none"
 function cardHtml(p) {
   const id = encodeURIComponent(p.id);
   const thumb = p.has_thumbnail
-    ? `<img src="/api/history/${id}/thumb" alt="" loading="lazy">`
+    ? `<img src="${pq('/api/history/' + id + '/thumb')}" alt="" loading="lazy">`
     : PHOTO_ICON;
   const fails = Number(p.failure_count) || 0;
   const alarms = Number(p.false_alarms) || 0;
@@ -3435,7 +3782,7 @@ function detailHtml(p) {
   h += '<div class="sec">Event log</div><div class="log">' + eventsHtml(p.events) + '</div>';
   h += '<div class="actions">';
   if (p.timelapse && p.timelapse_available) {
-    h += `<a class="btn btn-primary" href="/download/timelapse?name=${encodeURIComponent(p.timelapse)}">
+    h += `<a class="btn btn-primary" href="${pq('/download/timelapse?name=' + encodeURIComponent(p.timelapse))}">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
@@ -3473,7 +3820,7 @@ async function load() {
   } catch (err) {
     countEl.textContent = '';
     listEl.innerHTML = '<div class="note">Could not load print history ('
-      + esc(err.message) + '). <a class="btn" href="/history">Retry</a></div>';
+      + esc(err.message) + '). <a class="btn" href="' + pq('/history') + '">Retry</a></div>';
   }
 }
 
