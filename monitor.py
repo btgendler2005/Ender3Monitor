@@ -22,9 +22,10 @@ from ender3monitor.config import Config
 from ender3monitor.camera import CameraManager
 from ender3monitor.analyzer import build_context_note, create_analyzer, AnalysisResult
 from ender3monitor.notifier import EmailNotifier
-from ender3monitor.metrics import MonitorMetrics
+from ender3monitor.metrics import shared_metrics
 from ender3monitor.timelapse import TimelapseManager
 from ender3monitor.printer import PrinterController, _fmt_duration
+from ender3monitor.moonraker import MoonrakerController
 from ender3monitor.push import PushNotifier
 from ender3monitor.maintenance import MaintenanceTracker
 from ender3monitor.history import HistoryStore, record_session
@@ -199,8 +200,15 @@ def _header() -> None:
 
 
 class Monitor:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, multi_printer: bool = False) -> None:
         self.config = config
+        self.printer_id = config.printer_id
+        self.printer_name = config.printer_name
+        # Per-printer files (settings/history/maintenance). The primary printer
+        # keeps the project-root files it always used; others get printers/<id>/.
+        data_dir = Path(config.data_dir) if config.data_dir else None
+        if data_dir is not None:
+            data_dir.mkdir(parents=True, exist_ok=True)
         self.camera: Optional[CameraManager] = None
         self.analyzer = create_analyzer(
             backend=config.analyzer_backend,
@@ -218,7 +226,7 @@ class Monitor:
             sender=config.smtp_sender,
             recipient=config.smtp_recipient,
         )
-        self.metrics = MonitorMetrics()
+        self.metrics = shared_metrics()
 
         # Runtime-editable operational settings (seeded from .env/Config on first
         # run, then settings.json wins). Live keys are read straight from here in
@@ -241,6 +249,7 @@ class Monitor:
                 "maintenance_reminder_hours": config.maintenance_reminder_hours,
             },
             on_change=self._apply_setting,
+            path=(data_dir / "settings.json") if data_dir else None,
         )
 
         self.timelapse = TimelapseManager(
@@ -257,23 +266,35 @@ class Monitor:
         self._gcode_watcher: Optional[VolumeWatcher] = None
         self._gcode_index: Optional[GcodeIndex] = None   # index for the running print
         self._gcode_z_mismatches: int = 0
-        self._init_gcode_index()
+        if not config.is_network:
+            # Network printers report layers/ETA/job name themselves.
+            self._init_gcode_index()
 
-        # Optional printer USB control + push notifications
-        self.printer = PrinterController(
-            config.printer_port, config.printer_baud,
-            min_command_interval=getattr(config, "printer_min_command_interval", 5.0),
-            sensor_poll_printing=getattr(config, "printer_runout_sensor_poll_seconds", 0.0))
+        # Printer control: USB serial (Marlin) or Moonraker over the network.
+        if config.is_network:
+            self.printer = MoonrakerController(config.moonraker_url, name=config.printer_name)
+        else:
+            self.printer = PrinterController(
+                config.printer_port, config.printer_baud,
+                min_command_interval=getattr(config, "printer_min_command_interval", 5.0),
+                sensor_poll_printing=getattr(config, "printer_runout_sensor_poll_seconds", 0.0))
+        # Only the primary printer feeds the e3m_printer_* gauges, so existing
+        # Grafana dashboards keep showing the printer they were built for.
+        self._export_printer_metrics = not config.is_network
         self.push = PushNotifier(
             ntfy_topic=config.ntfy_topic,
             discord_webhook=config.discord_webhook,
             telegram_bot_token=config.telegram_bot_token,
             telegram_chat_id=config.telegram_chat_id,
         )
+        if multi_printer:
+            self.push.title_prefix = config.printer_name
+            self.notifier.tag = f"Ender3Monitor · {config.printer_name}"
         self.notifier.muted = not self.settings.get("email_notifications")
         self.push.telegram_muted = not self.settings.get("telegram_notifications")
         self.maintenance = MaintenanceTracker(
-            reminder_hours=self.settings.get("maintenance_reminder_hours"))
+            reminder_hours=self.settings.get("maintenance_reminder_hours"),
+            path=(data_dir / "maintenance.json") if data_dir else None)
 
         self._running = False
         self._stop_event = threading.Event()
@@ -309,7 +330,7 @@ class Monitor:
         # Print history (one record per monitoring session; best-effort)
         self.history: Optional[HistoryStore] = None
         try:
-            self.history = HistoryStore()
+            self.history = HistoryStore(data_dir / "history" if data_dir else None)
         except Exception as exc:
             print(f"  [HISTORY] disabled: {exc}")
         self._session_started_at: Optional[float] = None
@@ -536,10 +557,10 @@ class Monitor:
         can be plugged in later (or recover from a bumped cable) without a
         restart.
         """
-        if not self.config.printer_port:
+        if not self.config.printer_port and not self.config.is_network:
             return   # USB control disabled
         if self.printer.connect():
-            print(f"  Printer connected on {self.printer.status.port}.")
+            print(f"  {self.printer_name} connected on {self.printer.status.port}.")
         else:
             print(f"  Printer not connected: {self.printer.status.last_error}")
             print("  Will keep retrying in the background…")
@@ -624,8 +645,9 @@ class Monitor:
                 self.printer.connect()          # quiet retry; logged on transition below
 
             # Mirror live telemetry into Prometheus gauges each poll.
-            ops.update_printer(self.printer.status)
-            ops.printer_commands_per_minute.set(self.printer.commands_last_minute())
+            if self._export_printer_metrics:
+                ops.update_printer(self.printer.status)
+                ops.printer_commands_per_minute.set(self.printer.commands_last_minute())
 
             # Log + clean up on connect/disconnect transitions
             now_connected = self.printer.connected

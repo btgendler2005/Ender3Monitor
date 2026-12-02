@@ -28,6 +28,8 @@ class PushNotifier:
         self.telegram_bot_token = (telegram_bot_token or "").strip()
         self.telegram_chat_id = (telegram_chat_id or "").strip()
         self.telegram_muted = False   # runtime toggle (settings: telegram_notifications)
+        # With several printers, every title says which one: "U1 · 🧵 Filament ran out".
+        self.title_prefix = ""
 
     @property
     def enabled(self) -> bool:
@@ -53,6 +55,8 @@ class PushNotifier:
         of inline buttons under the Telegram message (other channels ignore it).
         Presses arrive as callback_query updates on the bot's getUpdates poll.
         """
+        if self.title_prefix:
+            title = f"{self.title_prefix} · {title}"
         if self.ntfy_topic:
             self._safe_channel("ntfy", self._send_ntfy, title, message, priority)
         if self.discord_webhook:

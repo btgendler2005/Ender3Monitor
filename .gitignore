@@ -42,3 +42,6 @@ gcode_index/
 
 # Print history (app-owned)
 history/
+
+# Per-printer data for network printers (settings, history, timelapses)
+printers/
