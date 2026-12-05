@@ -74,6 +74,12 @@ WARMUP_TEMP_TOLERANCE = 5.0
 RUNOUT_M600_BEHIND_BYTES = 32768
 RUNOUT_M600_AHEAD_BYTES = 4096
 
+# A Moonraker (Klipper) printer pauses briefly on its own, e.g. around a tool
+# change, and those pauses need no person. Only alert once a pause the monitor
+# didn't cause has lasted this long. Marlin's M600 path has its own hysteresis
+# (see PrinterController._note_pause_marker) and alerts immediately.
+NETWORK_PAUSE_ALERT_MIN_SECONDS = 20.0
+
 # Print-complete detection: stop after this many consecutive still frames
 NO_MOTION_LIMIT = 4         # 4 × 30 s = 2 minutes
 MOTION_THRESHOLD = 5.0      # mean absolute pixel difference (0–255) to count as "changed"
@@ -109,6 +115,45 @@ def failure_review_buttons(review_id: str) -> list:
         ("⏸ Keep paused", f"{p}:keep_paused:{review_id}"),
         ("🚫 False alarm", f"{p}:false_alarm:{review_id}"),
     ]
+
+
+def pause_alert(printer) -> dict:
+    """Describe the current printer-made pause from what is actually known.
+
+    Marlin over serial: the "paused for user" busy reply mid-print is an
+    embedded M600, so the color-change wording is right. A Moonraker
+    printer pauses for many reasons (M600, its own feed/clog detection,
+    defect detection…), so it is called an M600 only if it says so: its
+    own message is repeated when it gives one, otherwise the alert stays
+    generic and points at the printer's screen/app.
+    """
+    st = printer.status
+    reason = getattr(st, "pause_reason", None)
+    if reason:
+        return {
+            "title": "⚠️ Printer paused",
+            "message": reason,
+            "status": f"Paused – {reason}",
+            "desc": f"Printer paused: {reason}",
+            "log": f"Printer paused: {reason}",
+        }
+    if isinstance(printer, MoonrakerController):
+        return {
+            "title": "⚠️ Printer paused",
+            "message": "Printer paused — check the printer screen/app "
+                       "for the reason, then resume when ready.",
+            "status": "Paused – check the printer screen/app",
+            "desc": "Printer paused (no reason reported)",
+            "log": "Printer paused (no reason reported).",
+        }
+    return {
+        "title": "🎨 Time to change filament",
+        "message": "The printer hit an M600 and is waiting — swap "
+                   "filament/color and resume when ready.",
+        "status": "Paused – change filament (M600)",
+        "desc": "Printer paused for a filament/color change (M600)",
+        "log": "Paused for filament/color change (M600).",
+    }
 
 
 def parse_failure_review_callback(data: str) -> Optional[tuple]:
@@ -363,6 +408,8 @@ class Monitor:
         # M600 color/filament-change alert — latched per pause episode so a
         # multi-color print's later M600s each re-alert once resumed between them.
         self._color_change_alerted: bool = False
+        # When the current printer-made pause began (Moonraker alert debounce).
+        self._pause_seen_since: Optional[float] = None
 
         # Filament runout — same per-episode latch, plus a flag marking the
         # current pause as a runout so the M600 alert stands down for it.
@@ -951,28 +998,41 @@ class Monitor:
                 )
 
     def _check_color_change(self) -> None:
-        """Alert when the printer pauses mid-print for an M600 color/filament
-        change (see `PrinterController._note_pause_marker`). Runs unconditionally
-        in the 5 s poll loop — independent of whether a camera-monitoring
-        session is active — so the alert fires even if this app's AI analysis
-        was never started for the current print.
+        """Alert when the printer pauses mid-print waiting on a person: an M600
+        color/filament change on Marlin (see
+        `PrinterController._note_pause_marker`), or any pause the monitor
+        didn't cause on a Moonraker printer, worded from its own pause reason
+        (see `pause_alert`). Runs unconditionally in the 5 s poll loop —
+        independent of whether a camera-monitoring session is active — so the
+        alert fires even if this app's AI analysis was never started for the
+        current print.
         """
         if self._pause_is_runout:
             # This pause is a filament runout — _check_filament_runout owns it
             # and has already alerted. Drop our own latch so a genuine M600
             # later in the same print still fires.
             self._color_change_alerted = False
+            self._pause_seen_since = None
             return
         paused = bool(self.printer.status.filament_change_pause)
+        if not paused:
+            self._pause_seen_since = None
+        elif self._pause_seen_since is None:
+            self._pause_seen_since = time.time()
         if paused and not self._color_change_alerted:
+            if (isinstance(self.printer, MoonrakerController)
+                    and time.time() - self._pause_seen_since
+                    < NETWORK_PAUSE_ALERT_MIN_SECONDS):
+                return   # likely a short internal pause (tool change); wait
             self._color_change_alerted = True
-            print("\n  [PRINTER] Paused for filament/color change (M600).")
+            alert = pause_alert(self.printer)
+            print(f"\n  [PRINTER] {alert['log']}")
             if self._running:
                 with self._lock:
-                    self.status = "Paused – change filament (M600)"
+                    self.status = alert["status"]
             self.events.append({
                 "t": time.time(), "type": "color_change", "conf": None,
-                "desc": "Printer paused for a filament/color change (M600)",
+                "desc": alert["desc"],
                 "detected": True,
             })
             try:
@@ -981,14 +1041,13 @@ class Monitor:
                 pass
             if self.push.enabled:
                 self.push.send(
-                    title="🎨 Time to change filament",
-                    message="The printer hit an M600 and is waiting — swap "
-                             "filament/color and resume when ready.",
+                    title=alert["title"],
+                    message=alert["message"],
                     priority="high",
                 )
         elif not paused and self._color_change_alerted:
             self._color_change_alerted = False
-            print("\n  [PRINTER] Filament/color change resumed.")
+            print("\n  [PRINTER] Pause over — printing resumed.")
             if self._running:
                 with self._lock:
                     self.status = "Monitoring…"
@@ -1302,7 +1361,7 @@ class Monitor:
                                 if runout_pause:
                                     self.status = "Paused – filament runout"
                                 elif color_change_pause:
-                                    self.status = "Paused – change filament (M600)"
+                                    self.status = pause_alert(self.printer)["status"]
                                 elif near_completion:
                                     self.status = "Finishing… (near complete)"
                                 elif result.failure_type == "no_printer":

@@ -129,6 +129,147 @@ def test_our_own_pause_is_not_a_filament_change(u1):
     assert not c.status.paused
 
 
+U1_FEED_ERROR = ("Check if the filament for Toolhead 1 is broken inside the tube, "
+                 "tangled on the spool, or if the toolhead is clogged")
+
+
+def test_pause_reason_captured_from_print_stats_message(u1):
+    c, fake = u1
+    fake.status = status(state="paused", paused=True)
+    fake.status["print_stats"]["message"] = U1_FEED_ERROR
+    c.refresh_status()
+    assert c.status.pause_reason == U1_FEED_ERROR
+    assert c.status.as_dict()["pause_reason"] == U1_FEED_ERROR
+
+
+def test_pause_reason_from_display_status_and_deduplicated(u1):
+    c, fake = u1
+    fake.status = status(state="paused", paused=True)
+    fake.status["display_status"]["message"] = "Filament tangled"
+    fake.status["print_stats"]["message"] = "Filament tangled"
+    c.refresh_status()
+    assert c.status.pause_reason == "Filament tangled"
+
+
+def test_pause_reason_ignores_webhooks_ready_boilerplate(u1):
+    c, fake = u1
+    fake.status = status(state="paused", paused=True)
+    fake.status["webhooks"] = {"state": "ready", "state_message": "Printer is ready"}
+    c.refresh_status()
+    assert c.status.filament_change_pause and c.status.pause_reason is None
+
+
+def test_pause_reason_cleared_when_resumed(u1):
+    c, fake = u1
+    fake.status = status(state="paused", paused=True)
+    fake.status["print_stats"]["message"] = U1_FEED_ERROR
+    c.refresh_status()
+    fake.status = status()
+    c.refresh_status()
+    assert c.status.pause_reason is None
+
+
+def test_own_pause_has_no_pause_reason(u1):
+    c, fake = u1
+    c.pause()
+    fake.status = status(state="paused", paused=True)
+    fake.status["display_status"]["message"] = "Paused by monitor"
+    c.refresh_status()
+    assert c.status.pause_reason is None
+
+
+# ── Pause alert wording (Monitor._check_color_change on a Moonraker printer) ──
+
+class _Push:
+    enabled = True
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, title, message, priority="default"):
+        self.sent.append((title, message, priority))
+
+
+class _Mon:
+    """Bare stand-in exposing only what Monitor._check_color_change touches."""
+    def __init__(self, printer):
+        import threading
+        from collections import deque
+        self.printer = printer
+        self.push = _Push()
+        self._color_change_alerted = False
+        self._pause_is_runout = False
+        self._pause_seen_since = None
+        self._running = True
+        self.status = "Monitoring…"
+        self._lock = threading.Lock()
+        self.events = deque(maxlen=50)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    import monitor
+    now = [1000.0]
+    monkeypatch.setattr(monitor.time, "time", lambda: now[0])
+    return now
+
+
+def _check(m):
+    from monitor import Monitor
+    Monitor._check_color_change(m)
+
+
+def test_network_pause_alert_carries_printer_reason(u1, clock):
+    from monitor import NETWORK_PAUSE_ALERT_MIN_SECONDS
+    c, fake = u1
+    m = _Mon(c)
+    fake.status = status(state="paused", paused=True)
+    fake.status["print_stats"]["message"] = U1_FEED_ERROR
+    c.refresh_status()
+
+    _check(m)                                  # pause just began: wait it out
+    assert m.push.sent == [] and not m._color_change_alerted
+    clock[0] += NETWORK_PAUSE_ALERT_MIN_SECONDS
+    _check(m)
+    assert m.push.sent == [("⚠️ Printer paused", U1_FEED_ERROR, "high")]
+    assert "M600" not in m.status and U1_FEED_ERROR in m.status
+    assert "M600" not in m.events[-1]["desc"]
+
+
+def test_network_pause_without_reason_is_generic(u1, clock):
+    from monitor import NETWORK_PAUSE_ALERT_MIN_SECONDS
+    c, fake = u1
+    m = _Mon(c)
+    fake.status = status(state="paused", paused=True)
+    c.refresh_status()
+    _check(m)
+    clock[0] += NETWORK_PAUSE_ALERT_MIN_SECONDS
+    _check(m)
+    assert len(m.push.sent) == 1
+    title, message, _ = m.push.sent[0]
+    assert title == "⚠️ Printer paused"
+    assert "check the printer screen/app" in message
+    for text in (title, message, m.status, m.events[-1]["desc"]):
+        assert "M600" not in text and "swap" not in text
+
+
+def test_short_network_pause_does_not_alert(u1, clock):
+    c, fake = u1
+    m = _Mon(c)
+    fake.status = status(state="paused", paused=True)
+    c.refresh_status()
+    _check(m)
+    clock[0] += 5                              # e.g. a tool change
+    fake.status = status()
+    c.refresh_status()
+    _check(m)
+    fake.status = status(state="paused", paused=True)
+    c.refresh_status()
+    clock[0] += 5
+    _check(m)                                  # a new pause restarts the wait
+    assert m.push.sent == [] and m.events.maxlen and len(m.events) == 0
+
+
 def test_runout_sensor_of_active_tool(u1):
     c, fake = u1
     fake.status = status(state="paused", paused=True, detected=False)

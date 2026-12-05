@@ -239,6 +239,10 @@ class PrinterStatus:
     # ending, so the UI can offer one Pause/Resume toggle. A pause made on the
     # printer's own LCD is not visible over serial and is not reflected here.
     paused: bool = False
+    # What the printer itself says about the pause it is in (Klipper's
+    # print_stats/display_status message, or a Klipper error state), when it
+    # says anything. Only Moonraker printers fill it; None when not paused.
+    pause_reason: Optional[str] = None
 
     # ── Filament runout ──
     # `filament_present` is the runout sensor read over M119 and normalised for
@@ -288,6 +292,7 @@ class PrinterStatus:
             "lifetime_print_seconds": self.lifetime_print_seconds,
             "filament_change_pause": self.filament_change_pause,
             "paused": self.paused,
+            "pause_reason": self.pause_reason,
             "filament_present": self.filament_present,
             "filament_sensor_reported": self.filament_sensor_reported,
             "filament_runout": self.filament_runout,

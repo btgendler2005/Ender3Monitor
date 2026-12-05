@@ -53,6 +53,29 @@ _BASE_OBJECTS = (
 )
 
 
+def _pause_reason(s: dict) -> Optional[str]:
+    """The printer's own words about a pause, from one status snapshot.
+
+    Klipper has no dedicated "pause reason" field; the candidates are
+    `print_stats.message` (set by errors and some firmware macros),
+    `display_status.message` (M117 / screen text) and, when Klipper itself is
+    not ready, `webhooks.state_message`. Its "Printer is ready" text while
+    ready is boilerplate, not a reason. Distinct non-empty messages are joined.
+    """
+    found = []
+    for obj, key in (("print_stats", "message"), ("display_status", "message")):
+        msg = (s.get(obj) or {}).get(key)
+        if isinstance(msg, str) and msg.strip():
+            found.append(msg.strip())
+    wh = s.get("webhooks") or {}
+    if wh.get("state") not in (None, "ready"):
+        msg = wh.get("state_message")
+        if isinstance(msg, str) and msg.strip():
+            found.append(msg.strip())
+    unique = list(dict.fromkeys(found))
+    return " — ".join(unique) if unique else None
+
+
 def normalize_url(url: str) -> str:
     """'10.0.0.164' / 'http://10.0.0.164/' → 'http://10.0.0.164'."""
     url = (url or "").strip().rstrip("/")
@@ -273,6 +296,9 @@ class MoonrakerController:
         # person: M600, a runout, or the U1's own defect detection. The monitor
         # classifies it (runout via the sensor above, else a filament change).
         st.filament_change_pause = state == "paused" and not self._self_paused
+        # Whatever the printer says about why it stopped, so the alert can
+        # repeat it rather than guess (a feed error is not a color change).
+        st.pause_reason = _pause_reason(s) if st.filament_change_pause else None
         if state != "paused":
             self._self_paused = False
 

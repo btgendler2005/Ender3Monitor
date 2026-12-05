@@ -419,8 +419,12 @@ def _printer_status_lines(mon=None) -> list:
     if pr.filament_runout:
         lines.append("🧵 Paused — filament runout")
     elif pr.filament_change_pause:
-        lines.append("🎨 Paused — waiting on you (filament change / printer pause)"
-                     if mon.config.is_network else "🎨 Paused — change filament (M600)")
+        if pr.pause_reason:
+            lines.append(f"⚠️ Paused — {pr.pause_reason}")
+        elif mon.config.is_network:
+            lines.append("⚠️ Paused — check the printer screen/app")
+        else:
+            lines.append("🎨 Paused — change filament (M600)")
     if pr.printing and pr.progress is not None:
         d = pr.as_dict()
         extra = []
@@ -2726,7 +2730,11 @@ function render(d) {
       prog.textContent = '🧵 Paused — filament runout';
       prog.style.color = 'var(--red)';
     } else if (p.filament_change_pause) {
-      prog.textContent = '🎨 Paused — change filament (M600)';
+      // Only a Marlin (serial) pause is known to be an M600; a network
+      // printer's pause is shown in its own words, or generically.
+      prog.textContent = p.pause_reason ? '⚠️ Paused — ' + p.pause_reason
+        : d.network_printer ? '⚠️ Paused — check the printer screen/app'
+        : '🎨 Paused — change filament (M600)';
       prog.style.color = 'var(--amber)';
     } else if (p.printing && p.progress != null) {
       prog.textContent = '';

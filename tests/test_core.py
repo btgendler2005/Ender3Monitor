@@ -523,6 +523,7 @@ class _FakeMonitorForColorChange:
         self.push = _FakePush()
         self._color_change_alerted = False
         self._pause_is_runout = False   # set by _check_filament_runout
+        self._pause_seen_since = None
         self._running = True
         self.status = "Monitoring…"
         self._lock = threading.Lock()
@@ -553,6 +554,22 @@ def test_check_color_change_alerts_once_per_pause_episode():
     m.printer.status.filament_change_pause = True
     Monitor._check_color_change(m)
     assert len(m.push.sent) == 2
+
+
+def test_serial_m600_alert_wording_unchanged():
+    # Marlin over serial: the pause is detected as an M600, alerts at once
+    # (no network debounce) and keeps the color-change wording.
+    m = _FakeMonitorForColorChange()
+    m.printer.status.filament_change_pause = True
+    Monitor._check_color_change(m)
+    assert m.push.sent == [(
+        "🎨 Time to change filament",
+        "The printer hit an M600 and is waiting — swap filament/color and "
+        "resume when ready.",
+        "high",
+    )]
+    assert m.status == "Paused – change filament (M600)"
+    assert m.events[-1]["desc"] == "Printer paused for a filament/color change (M600)"
 
 
 def test_check_color_change_skips_push_when_disabled():
@@ -930,6 +947,7 @@ class _FakeMonitorForRunout:
         self._gcode_index = index
         self._runout_alerted = False
         self._pause_is_runout = False
+        self._pause_seen_since = None
         self._color_change_alerted = False
         self._running = True
         self.status = "Monitoring…"
