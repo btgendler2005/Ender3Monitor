@@ -219,3 +219,24 @@ def test_web_routes_by_printer_param(monkeypatch):
     assert web._slot("nope").monitor is a                # unknown id → primary
     assert web._tg_match_slot("u1").id == "snapmaker-u1"
     assert web._tg_match_slot("ender").id == "ender-3"
+
+
+def test_camera_never_wakes_over_another_client(monkeypatch):
+    """The Snapmaker app drives monitor.jpg itself; re-sending start_monitor
+    underneath it kicks the app off. Only wake when wanted AND frames are stale."""
+    from ender3monitor import moonraker as mr
+    cam = mr.MoonrakerCamera("10.0.0.1", keep_awake=lambda: False)
+    now = 1_000_000.0
+    # Nobody wants frames: never wake, even with a stale file.
+    assert not cam._should_wake(now)
+    cam.add_viewer()
+    # Fresh frames from another client (the app): leave the camera alone.
+    cam._last_new_frame = now - 2
+    assert not cam._should_wake(now)
+    # Stale and wanted: wake — but not again inside WAKE_INTERVAL.
+    cam._last_new_frame = now - mr.STALE_AFTER - 1
+    assert cam._should_wake(now)
+    cam._last_wake = now
+    assert not cam._should_wake(now + mr.WAKE_INTERVAL - 1)
+    assert cam._should_wake(now + mr.WAKE_INTERVAL + 1)
+
