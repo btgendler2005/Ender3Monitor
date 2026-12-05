@@ -238,7 +238,11 @@ class Monitor:
                 "first_layer_interval": config.first_layer_interval,
                 "first_layer_max_z": config.first_layer_max_z,
                 "camera_flip": _FLIP_CODE_TO_STR.get(config.camera_flip, "none"),
-                "auto_start_on_print": config.auto_start_on_print,
+                # Network printers (Snapmaker U1) do their own AI print
+                # monitoring, so ours — which spends Anthropic tokens — is
+                # opt-in there rather than starting with every print.
+                "auto_start_on_print": (config.auto_start_on_print
+                                        and not config.is_network),
                 "auto_pause_on_failure": config.auto_pause_on_failure,
                 "auto_pause_action": config.auto_pause_action,
                 "timelapse_mode": config.timelapse_mode,

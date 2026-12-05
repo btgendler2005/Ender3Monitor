@@ -14,8 +14,11 @@ as the USB/Marlin Ender:
     printer's built-in camera. On the U1's stock firmware that camera is not a
     stream: it writes `monitor.jpg` into Moonraker's `camera` file root about
     every 1.5 s, but only for a little while after a client sends the
-    `camera.start_monitor` JSON-RPC call over Moonraker's websocket. So this
-    re-sends that wake call while frames are wanted, and polls the file.
+    `camera.start_monitor` JSON-RPC call over Moonraker's websocket. The
+    Snapmaker app drives the same file while it is viewing, and re-sending the
+    wake call underneath it knocks the app's camera session off. So this only
+    reads the file, and sends the wake call only when frames are wanted *and*
+    nothing else is keeping the camera on (the file has gone stale).
 
 Only the standard library plus `websockets` (already a dependency of the web
 UI) is used. Every network failure degrades to "disconnected" / "no frame";
@@ -409,7 +412,8 @@ def _display_name(filename: Optional[str]) -> Optional[str]:
 # ─────────────────────────────────────────────────────────────────────────── #
 
 CAMERA_FILE = "/server/files/camera/monitor.jpg"
-WAKE_INTERVAL = 8.0          # re-send camera.start_monitor this often while wanted
+WAKE_INTERVAL = 20.0         # never send camera.start_monitor more often than this
+STALE_AFTER = 8.0            # frames older than this mean nobody is driving the camera
 ACTIVE_POLL = 1.0            # fetch the JPEG this often with a viewer / analysis
 IDLE_POLL = 5.0              # …and this often otherwise while awake
 DEMAND_WINDOW = 10.0         # a snapshot request keeps the camera awake this long
@@ -442,6 +446,7 @@ class MoonrakerCamera:
         self._viewers = 0
         self._last_demand = 0.0
         self._last_wake = 0.0
+        self._last_new_frame = 0.0    # when monitor.jpg last changed (any driver)
         self._running = False
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -582,27 +587,39 @@ class MoonrakerCamera:
             except RuntimeError:
                 pass
 
+    def _should_wake(self, now: float) -> bool:
+        """Wake the camera only when we want frames, nothing else (the
+        Snapmaker app, Orca, the printer's own monitoring) is producing them,
+        and we haven't just tried. Never talk over another client's session."""
+        if now - self._last_new_frame < STALE_AFTER:
+            return False
+        if now - self._last_wake < WAKE_INTERVAL:
+            return False
+        return self._wanted()
+
+    def _poll_once(self) -> None:
+        """Read monitor.jpg (a plain file GET — harmless to other clients)."""
+        try:
+            raw = self._fetch_jpeg()
+            with self._lock:
+                changed = raw is not None and raw != self._raw_jpeg
+            if changed:
+                self._last_new_frame = time.time()
+                self._publish(raw)
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = f"fetch failed: {exc}"
+
     def _loop(self) -> None:
         while self._running:
-            wanted = self._wanted()
-            if wanted:
-                now = time.time()
-                if now - self._last_wake >= WAKE_INTERVAL:
-                    try:
-                        self._send_wake()
-                        self._last_wake = now
-                        self.last_error = None
-                    except Exception as exc:
-                        self.last_error = f"wake failed: {exc}"
-                        self._last_wake = now - WAKE_INTERVAL + 3   # retry soon
+            self._poll_once()
+            now = time.time()
+            if self._should_wake(now):
+                self._last_wake = now
                 try:
-                    raw = self._fetch_jpeg()
-                    with self._lock:
-                        changed = raw is not None and raw != self._raw_jpeg
-                    if changed:
-                        self._publish(raw)
+                    self._send_wake()
                 except Exception as exc:
-                    self.last_error = f"fetch failed: {exc}"
+                    self.last_error = f"wake failed: {exc}"
             active = self._viewers > 0 or time.time() - self._last_demand < DEMAND_WINDOW
             self._wake.wait(timeout=ACTIVE_POLL if active else IDLE_POLL)
             self._wake.clear()

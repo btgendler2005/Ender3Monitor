@@ -258,11 +258,17 @@ confirmed failure all work; Cooldown turns off every tool head and the bed.
 
 **The built-in camera.** On stock U1 firmware the camera isn't a stream: it
 writes a still to Moonraker's `camera` folder about every 1.5 s, but only for a
-short while after it's woken. The monitor wakes it (the `camera.start_monitor`
-call on Moonraker's websocket) while you're watching the tab or a print is
-running, and lets it sleep otherwise. Expect ~1 fps in the live view — plenty
-for AI analysis and timelapses. A page opened cold takes a few seconds to show
-the first frame.
+short while after it's woken. The monitor only reads that still. It wakes the
+camera itself (the `camera.start_monitor` call on Moonraker's websocket) only
+when you're watching the tab or AI monitoring is running **and** nothing else is
+already driving the camera — so it never talks over the Snapmaker app or Orca,
+and shows their frames when they're open. Expect ~1 fps in the live view. A
+page opened cold takes a few seconds to show the first frame.
+
+**AI monitoring is opt-in on network printers.** The U1 runs its own print
+failure detection, so the monitor's AI analysis (which spends Anthropic tokens)
+does not auto-start with each U1 print. Start it from the tab, or turn on
+"auto-start on print" in that printer's settings, if you want both.
 
 **Pauses.** A pause the monitor didn't send is reported as the printer waiting
 on you (filament change, the U1's own detection, or a pause from its screen). If

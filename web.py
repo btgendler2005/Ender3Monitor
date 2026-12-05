@@ -740,10 +740,11 @@ async def lifespan(app: FastAPI):
             stream = MoonrakerCamera(
                 cfg.moonraker_url,
                 flip=_FLIP_STR_TO_CODE.get(mon.settings.get("camera_flip")),
-                # Keep the printer's camera awake while there's a print to
-                # watch; it sleeps again when idle and nobody is looking.
-                keep_awake=(lambda m=mon: m._running or (
-                    m.printer.connected and m.printer.status.printing)))
+                # Only wake the printer's camera for our own AI monitoring
+                # (and only if nothing else is already driving it). A print
+                # alone is not a reason: the printer and the Snapmaker app
+                # watch it themselves.
+                keep_awake=(lambda m=mon: m._running))
         else:
             stream = StreamCapture(_resolve_stream_index(), flip=cfg.camera_flip)
         stream.start()
